@@ -1,0 +1,25 @@
+[package]
+name = "netfuse"
+version = "2.0.0"
+description = "Combine several internet connections into one fast download manager"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["unstable"] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+netdev = "0"
+regex = "1"
+percent-encoding = "2"
+base64 = "0.22"
+
+[profile.release]
+strip = true
+codegen-units = 4

@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NetFuse</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- icon sprite -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></symbol>
+      <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M2.5 12h19M12 2.5c2.6 2.8 3.9 6 3.9 9.5s-1.3 6.7-3.9 9.5c-2.6-2.8-3.9-6-3.9-9.5s1.3-6.7 3.9-9.5z"/></symbol>
+      <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M5 12.6a11 11 0 0 1 14 0M1.5 9a16 16 0 0 1 21 0M8.6 16.1a6 6 0 0 1 6.8 0M12 20h.01"/></symbol>
+      <symbol id="i-ethernet" viewBox="0 0 24 24"><path d="M9 2v5M15 2v5M6 7h12v4a6 6 0 0 1-12 0zM12 17v5"/></symbol>
+      <symbol id="i-phone" viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/></symbol>
+      <symbol id="i-net" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5v4M12 11.5l-5.5 5.5M12 11.5l5.5 5.5"/></symbol>
+      <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></symbol>
+      <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2.5h7.5A2.5 2.5 0 0 1 21 10v7.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/></symbol>
+      <symbol id="i-open" viewBox="0 0 24 24"><path d="M14 4h6v6M10 14L20 4M19 13.5V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4.5"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3.5 6.5h17M9 6.5V4h6v2.5M18.5 6.5 17.6 20H6.4L5.5 6.5M10 10.5v6M14 10.5v6"/></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+      <symbol id="i-left" viewBox="0 0 24 24"><path d="M19 12H5M11 18l-6-6 6-6"/></symbol>
+      <symbol id="i-right" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+      <symbol id="i-reload" viewBox="0 0 24 24"><path d="M20.5 12A8.5 8.5 0 1 1 18 6M20.5 3.5v5h-5"/></symbol>
+      <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 11l9-7.5 9 7.5M5.5 9.5V20h13V9.5"/></symbol>
+      <symbol id="i-video" viewBox="0 0 24 24"><rect x="2.5" y="6" width="13.5" height="12" rx="2.5"/><path d="M16 10.5l5.5-3.5v10l-5.5-3.5z"/></symbol>
+      <symbol id="i-music" viewBox="0 0 24 24"><path d="M9 18V5.5l11-2V16"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></symbol>
+      <symbol id="i-magnet" viewBox="0 0 24 24"><path d="M5 4h4.5v8.5a2.5 2.5 0 0 0 5 0V4H19v8.5a7 7 0 0 1-14 0zM5 8.5h4.5M14.5 8.5H19"/></symbol>
+      <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2.5H6.5A2 2 0 0 0 4.5 4.5v15a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V8z"/><path d="M14 2.5V8h5.5"/></symbol>
+      <symbol id="i-box" viewBox="0 0 24 24"><path d="M21 8 12 3 3 8v8l9 5 9-5zM3 8l9 5 9-5M12 13v8"/></symbol>
+      <symbol id="i-app" viewBox="0 0 24 24"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></symbol>
+      <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3.5" width="18" height="17" rx="2.5"/><circle cx="9" cy="9.5" r="1.8"/><path d="m21 16-5-5-9.5 9.5"/></symbol>
+      <symbol id="i-doc" viewBox="0 0 24 24"><path d="M14 2.5H6.5A2 2 0 0 0 4.5 4.5v15a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V8z"/><path d="M14 2.5V8h5.5M8.5 13h7M8.5 17h5"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6.5 9 17.5l-5-5"/></symbol>
+      <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M12 7.5v5.5M12 16.5h.01"/></symbol>
+      <symbol id="i-clip" viewBox="0 0 24 24"><rect x="8" y="2.5" width="8" height="4" rx="1"/><path d="M16 4.5h2a2 2 0 0 1 2 2V20a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6.5a2 2 0 0 1 2-2h2"/></symbol>
+      <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2.5 4 14h7l-1 7.5L19 10h-7z"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7.5"/><path d="m21 21-4.5-4.5"/></symbol>
+      <symbol id="i-retry" viewBox="0 0 24 24"><path d="M3.5 12A8.5 8.5 0 1 0 6 6M3.5 3.5v5h5"/></symbol>
+      <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13.5a4.5 4.5 0 0 0 6.8.5l3-3a4.5 4.5 0 0 0-6.4-6.4L12 6M14 10.5a4.5 4.5 0 0 0-6.8-.5l-3 3a4.5 4.5 0 0 0 6.4 6.4L12 18"/></symbol>
+    </defs>
+  </svg>
+
+  <div class="app">
+    <aside class="side">
+      <div class="brand">
+        <img src="logo.png" alt="" class="brand-logo">
+        <span>NetFuse</span>
+      </div>
+      <nav class="nav">
+        <button class="nav-btn active" data-page="downloads"><svg><use href="#i-download"/></svg><span>Downloads</span><b class="badge" id="badge-active" hidden></b></button>
+        <button class="nav-btn" data-page="browser"><svg><use href="#i-globe"/></svg><span>Browser</span></button>
+        <button class="nav-btn" data-page="networks"><svg><use href="#i-net"/></svg><span>Connections</span><b class="badge soft" id="badge-nets" hidden></b></button>
+        <button class="nav-btn" data-page="settings"><svg><use href="#i-sliders"/></svg><span>Settings</span></button>
+      </nav>
+      <div class="side-foot">
+        <div class="speed-label">Total speed</div>
+        <div class="speed-big" id="total-speed">0 B/s</div>
+        <div class="speed-nets" id="side-nets"></div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- DOWNLOADS -->
+      <section class="page active" id="page-downloads">
+        <header class="page-head">
+          <h1>Downloads</h1>
+          <div class="grow"></div>
+          <button class="btn ghost" id="btn-pause-all" title="Pause everything"><svg><use href="#i-pause"/></svg>Pause all</button>
+          <button class="btn ghost" id="btn-resume-all" title="Start everything"><svg><use href="#i-play"/></svg>Start all</button>
+          <button class="btn primary" id="btn-add"><svg><use href="#i-plus"/></svg>New download</button>
+        </header>
+
+        <form class="quick" id="quick-form" autocomplete="off">
+          <svg class="quick-icon"><use href="#i-link"/></svg>
+          <input id="quick-input" placeholder="Paste any link — a file, YouTube, Instagram, TikTok, or a magnet link" spellcheck="false">
+          <button type="button" class="btn ghost small" id="quick-paste" title="Paste from clipboard"><svg><use href="#i-clip"/></svg>Paste</button>
+          <button type="submit" class="btn primary small">Download</button>
+        </form>
+
+        <div class="filters">
+          <div class="chips" id="filters">
+            <button class="chip active" data-f="all">All</button>
+            <button class="chip" data-f="active">Active</button>
+            <button class="chip" data-f="done">Finished</button>
+            <button class="chip" data-f="Video">Videos</button>
+            <button class="chip" data-f="Music">Music</button>
+            <button class="chip" data-f="Torrents">Torrents</button>
+            <button class="chip" data-f="files">Files</button>
+          </div>
+          <div class="grow"></div>
+          <label class="search"><svg><use href="#i-search"/></svg><input id="search" placeholder="Search" spellcheck="false"></label>
+          <button class="btn ghost small" id="btn-clear" title="Remove finished downloads from the list">Clear finished</button>
+        </div>
+
+        <div class="list" id="list"></div>
+        <div class="empty" id="empty" hidden>
+          <div class="empty-art"><svg><use href="#i-download"/></svg></div>
+          <h2>Nothing here yet</h2>
+          <p>Paste a link above, or open the <a href="#" data-goto="browser">Browser</a> and find something to download.</p>
+        </div>
+      </section>
+
+      <!-- BROWSER -->
+      <section class="page" id="page-browser">
+        <div class="browser-bar">
+          <button class="icon-btn" data-act="back" title="Back"><svg><use href="#i-left"/></svg></button>
+          <button class="icon-btn" data-act="forward" title="Forward"><svg><use href="#i-right"/></svg></button>
+          <button class="icon-btn" data-act="reload" id="btn-reload" title="Reload"><svg><use href="#i-reload"/></svg></button>
+          <button class="icon-btn" id="btn-home" title="Home"><svg><use href="#i-home"/></svg></button>
+          <form id="addr-form" class="addr" autocomplete="off">
+            <svg class="addr-icon"><use href="#i-search"/></svg>
+            <input id="addr" placeholder="Search or type a website" spellcheck="false">
+            <span class="addr-spin" id="addr-spin" hidden></span>
+          </form>
+          <button class="btn" id="btn-grab" title="Download the video or music on this page"><svg><use href="#i-download"/></svg>Download this</button>
+        </div>
+        <div class="web-area" id="web-area">
+          <div class="web-hint">Loading the browser…</div>
+        </div>
+      </section>
+
+      <!-- CONNECTIONS -->
+      <section class="page" id="page-networks">
+        <header class="page-head">
+          <h1>Connections</h1>
+          <div class="grow"></div>
+          <button class="btn ghost" id="btn-refresh-nets"><svg><use href="#i-reload"/></svg>Refresh</button>
+        </header>
+        <div class="hero">
+          <div>
+            <div class="hero-label">Combined speed right now</div>
+            <div class="hero-speed" id="hero-speed">0 B/s</div>
+            <div class="hero-sub" id="hero-sub"></div>
+          </div>
+          <canvas id="hero-chart" width="520" height="110"></canvas>
+        </div>
+        <div class="net-grid" id="net-grid"></div>
+        <div class="tip">
+          <svg><use href="#i-zap"/></svg>
+          <div>
+            <b>How to add more connections</b>
+            <ol>
+              <li><b>LAN:</b> plug a network cable into the PC.</li>
+              <li><b>Wi-Fi:</b> connect to Wi-Fi as usual (a USB Wi-Fi adapter lets you join a second Wi-Fi).</li>
+              <li><b>Phone:</b> connect it with a USB cable, then on the phone turn on <i>Settings → Hotspot &amp; tethering → USB tethering</i>.</li>
+            </ol>
+            Each connection must come from a different internet source. Two connections to the same router won't add speed.
+          </div>
+        </div>
+      </section>
+
+      <!-- SETTINGS -->
+      <section class="page" id="page-settings">
+        <header class="page-head"><h1>Settings</h1><div class="grow"></div><span class="saved" id="saved" hidden><svg><use href="#i-check"/></svg>Saved</span></header>
+        <div class="settings" id="settings"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ADD DIALOG -->
+  <div class="overlay" id="add" hidden>
+    <div class="dialog">
+      <div class="dlg-head">
+        <h2>New download</h2>
+        <button class="icon-btn" data-close title="Close"><svg><use href="#i-x"/></svg></button>
+      </div>
+      <form id="add-form" autocomplete="off">
+        <div class="field-row">
+          <input id="add-url" class="input big" placeholder="Paste a link here" spellcheck="false">
+          <button type="button" class="btn ghost" id="add-paste"><svg><use href="#i-clip"/></svg>Paste</button>
+        </div>
+        <div class="add-hint">Works with normal file links, YouTube, Instagram, TikTok, Facebook, X and 1000+ sites, and magnet links. <a href="#" id="add-torrent">Open a .torrent file</a></div>
+        <div id="add-result" class="add-result"></div>
+        <div class="dlg-foot">
+          <label class="toggle-line"><input type="checkbox" id="add-start" checked><span class="switch"></span>Start right away</label>
+          <div class="grow"></div>
+          <button type="button" class="btn ghost" data-close>Cancel</button>
+          <button type="submit" class="btn primary" id="add-go" disabled><svg><use href="#i-download"/></svg>Download</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- CONFIRM DIALOG -->
+  <div class="overlay" id="confirm" hidden>
+    <div class="dialog small">
+      <div class="dlg-head"><h2 id="confirm-title">Remove download?</h2></div>
+      <p id="confirm-text" class="muted"></p>
+      <label class="check-line" id="confirm-check-line"><input type="checkbox" id="confirm-check"> Also delete the downloaded file</label>
+      <div class="dlg-foot">
+        <div class="grow"></div>
+        <button class="btn ghost" data-close>Cancel</button>
+        <button class="btn danger" id="confirm-ok">Remove</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toasts" id="toasts"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

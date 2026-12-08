@@ -1,0 +1,4 @@
+/target/
+/gen/schemas
+/bin/*.exe
+/bin/*.zip

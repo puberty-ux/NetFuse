@@ -1,0 +1,67 @@
+name: Build NetFuse for Windows
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download the bundled tools (yt-dlp, ffmpeg, deno, aria2)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $bin = "src-tauri/bin"
+          $tmp = "$env:RUNNER_TEMP/tools"
+          New-Item -ItemType Directory -Force $bin, $tmp | Out-Null
+
+          # video sites
+          Invoke-WebRequest "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "$bin/yt-dlp.exe"
+
+          # joins video + audio, converts to MP3
+          Invoke-WebRequest "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile "$tmp/ffmpeg.zip"
+          Expand-Archive "$tmp/ffmpeg.zip" "$tmp/ffmpeg"
+          Get-ChildItem "$tmp/ffmpeg" -Recurse -Include ffmpeg.exe, ffprobe.exe | Copy-Item -Destination $bin
+
+          # JavaScript runtime that yt-dlp needs for YouTube
+          Invoke-WebRequest "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip" -OutFile "$tmp/deno.zip"
+          Expand-Archive "$tmp/deno.zip" $bin -Force
+
+          # torrents and magnet links
+          Invoke-WebRequest "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip" -OutFile "$tmp/aria2.zip"
+          Expand-Archive "$tmp/aria2.zip" "$tmp/aria2"
+          Get-ChildItem "$tmp/aria2" -Recurse -Filter aria2c.exe | Copy-Item -Destination $bin
+
+          Get-ChildItem $bin | Format-Table Name, Length
+
+      - name: Build the app and the installer
+        run: npx --yes @tauri-apps/cli@^2 build
+
+      - name: Package installer and portable zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force "dist/NetFuse/bin" | Out-Null
+          Copy-Item "src-tauri/target/release/netfuse.exe" "dist/NetFuse/NetFuse.exe"
+          Copy-Item "src-tauri/bin/*.exe" "dist/NetFuse/bin/"
+          Compress-Archive "dist/NetFuse/*" "dist/NetFuse-portable-windows-x64.zip"
+          $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1
+          Copy-Item $setup.FullName "dist/NetFuse-Setup-windows-x64.exe"
+          Get-ChildItem dist -File | Format-Table Name, Length
+
+      - name: Publish a release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v2.0.${{ github.run_number }}"
+          $notes = "Download **NetFuse-Setup-windows-x64.exe** and run it. Everything it needs is included.`n`nNo install wanted? Download the portable zip, unzip it, and run NetFuse.exe."
+          gh release create $tag "dist/NetFuse-Setup-windows-x64.exe" "dist/NetFuse-portable-windows-x64.zip" --title "NetFuse 2.0.${{ github.run_number }}" --notes $notes --target $env:GITHUB_SHA --latest
