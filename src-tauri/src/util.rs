@@ -11,6 +11,34 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// When the computer last started (Unix seconds), if known.
+pub fn boot_time_secs() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        // milliseconds since Windows started
+        let ms = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+        Some(now_secs().saturating_sub(ms / 1000))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let up: f64 = std::fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse().ok()?;
+        Some(now_secs().saturating_sub(up as u64))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// True if the computer may have restarted after `when` (power cut, Windows crash).
+/// Unknown boot time, or a restart within 2 minutes of `when`, counts as restarted (the safe answer).
+pub fn restarted_since(when: u64) -> bool {
+    match boot_time_secs() {
+        Some(boot) => boot + 120 > when,
+        None => true,
+    }
+}
+
 /// Make a name safe for Windows / macOS / Linux file systems.
 pub fn safe_filename(name: &str) -> String {
     let mut out: String = name
@@ -150,5 +178,12 @@ mod tests {
         assert_eq!(safe_filename("con.txt"), "download_con.txt");
         assert_eq!(category_for("x.MP4"), "Video");
         assert_eq!(category_for("x.bin"), "Other");
+    }
+    #[test]
+    fn restart_detection() {
+        let boot = boot_time_secs().unwrap();
+        assert!(!restarted_since(now_secs()), "a checkpoint made now is after the last start");
+        assert!(restarted_since(boot.saturating_sub(10)), "a checkpoint from before the last start");
+        assert!(restarted_since(boot + 60), "within 2 minutes of start: play safe");
     }
 }

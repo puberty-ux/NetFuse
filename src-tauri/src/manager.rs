@@ -36,6 +36,10 @@ pub struct Item {
     pub audio_only: bool,
     pub headers: Vec<(String, String)>,
     pub remaining: Option<Vec<(u64, u64)>>,
+    /// last checkpoint that is surely on the disk (only while downloading)
+    pub remaining_flushed: Option<Vec<(u64, u64)>>,
+    /// when the checkpoint above was saved (Unix seconds; 0 = remaining is fully safe)
+    pub checkpoint_at: u64,
     pub thumbnail: String,
     pub torrent_file: String,
 }
@@ -162,7 +166,17 @@ impl Manager {
             .unwrap_or_default();
         for it in items.iter_mut() {
             if is_active(&it.status) {
-                it.status = "paused".into(); // the app was closed mid-download
+                // the app stopped mid-download (crash, power cut, forced close):
+                // continue from the last checkpoint automatically
+                it.status = "queued".into();
+                if it.kind == "direct" && it.checkpoint_at > 0 && crate::util::restarted_since(it.checkpoint_at) {
+                    // Windows restarted: data written but not flushed may be gone
+                    it.remaining = it.remaining_flushed.take();
+                    let missing: u64 = it.remaining.iter().flatten().map(|(a, b)| b - a + 1).sum();
+                    it.done = if it.remaining.is_some() { it.total.saturating_sub(missing) } else { 0 };
+                }
+                it.remaining_flushed = None;
+                it.checkpoint_at = 0;
             }
         }
         let next = items.iter().map(|i| i.id).max().unwrap_or(0) + 1;
@@ -381,8 +395,8 @@ impl Manager {
                     self.emit_state();
                 }
                 was_busy = busy;
-                if (dirty || busy) && last_save.elapsed() > Duration::from_secs(5) {
-                    self.sync_running_into_items();
+                let new_file = if busy { self.sync_running_into_items() } else { false };
+                if new_file || ((dirty || busy) && last_save.elapsed() >= engine::CHECKPOINT_EVERY) {
                     self.save_items();
                     last_save = Instant::now();
                 }
@@ -390,15 +404,39 @@ impl Manager {
         });
     }
 
-    fn sync_running_into_items(&self) {
+    /// Copy live progress into the saved list: name, file path and the last checkpoint.
+    /// Returns true when a download got its file path for the first time (save right away,
+    /// so a crash can never leave an unknown .part file behind).
+    fn sync_running_into_items(&self) -> bool {
         let running = self.running.lock().unwrap();
         let mut items = self.items.lock().unwrap();
+        let mut new_file = false;
         for it in items.iter_mut() {
-            if let Some(h) = running.get(&it.id) {
-                it.done = h.progress.done.load(Ordering::Relaxed);
-                it.total = h.progress.total.load(Ordering::Relaxed);
+            let Some(h) = running.get(&it.id) else { continue };
+            let p = &h.progress;
+            let name = p.name.lock().unwrap().clone();
+            if !name.is_empty() {
+                it.name = name;
+            }
+            let path = p.path.lock().unwrap().clone();
+            if !path.is_empty() && it.path != path {
+                it.path = path;
+                new_file = true;
+            }
+            it.total = p.total.load(Ordering::Relaxed);
+            if it.kind == "direct" {
+                if let Some(cp) = p.checkpoint.lock().unwrap().clone() {
+                    let missing: u64 = cp.remaining.iter().map(|(a, b)| b - a + 1).sum();
+                    it.done = cp.size.saturating_sub(missing);
+                    it.remaining = Some(cp.remaining);
+                    it.remaining_flushed = cp.flushed;
+                    it.checkpoint_at = now_secs();
+                }
+            } else {
+                it.done = p.done.load(Ordering::Relaxed);
             }
         }
+        new_file
     }
 
     // ------------------------------------------------------------ analyze
@@ -652,14 +690,16 @@ impl Manager {
     pub fn schedule(self: &Arc<Self>) {
         let max = self.settings.read().unwrap().max_active.max(1);
         let to_start: Vec<u64> = {
+            let running = self.running.lock().unwrap();
             let mut items = self.items.lock().unwrap();
-            let mut active = items.iter().filter(|i| is_active(&i.status)).count();
+            let mut active = items.iter().filter(|i| is_active(&i.status) || running.contains_key(&i.id)).count();
             let mut v = Vec::new();
             for it in items.iter_mut() {
                 if active >= max {
                     break;
                 }
-                if it.status == "queued" {
+                // still stopping from a pause: it is started again when that run has ended
+                if it.status == "queued" && !running.contains_key(&it.id) {
                     it.status = "downloading".into();
                     active += 1;
                     v.push(it.id);
@@ -762,6 +802,8 @@ impl Manager {
         let mut notify: Option<(String, bool)> = None;
         let exiting = self.exiting.load(Ordering::Relaxed);
         self.with_item(id, |it| {
+            it.remaining_flushed = None;
+            it.checkpoint_at = 0;
             if !name.is_empty() {
                 it.name = name.clone();
             }
@@ -787,8 +829,9 @@ impl Manager {
                     notify = Some((it.name.clone(), true));
                 }
                 Outcome::Paused { path, remaining } => {
-                    // closed while downloading: continue automatically next time
-                    it.status = if exiting { "queued".into() } else { "paused".into() };
+                    // closed while downloading: continue automatically next time;
+                    // Resume pressed while it was stopping: stay queued, it restarts below
+                    it.status = if exiting || it.status == "queued" { "queued".into() } else { "paused".into() };
                     if let Some(p) = path {
                         it.path = p.to_string_lossy().to_string();
                     }

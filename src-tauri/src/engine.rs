@@ -60,6 +60,28 @@ pub struct NetUse {
     pub status: Mutex<String>,
 }
 
+/// Where a download got to, saved so a crash loses at most a few seconds.
+///
+/// Two versions, because two kinds of crash lose different things:
+/// - NetFuse crashes or is force-closed: everything it wrote is still kept by Windows,
+///   so `remaining` (refreshed every 5 s, cheap) is right.
+/// - Power cut or Windows crash: only data flushed to the disk survives, so
+///   `flushed` (refreshed every 30 s, after a flush) is the one to trust.
+/// Flushing every 5 s was tested and made big downloads up to 15x slower.
+#[derive(Clone, Debug)]
+pub struct Checkpoint {
+    pub size: u64,
+    /// byte ranges still missing (inclusive ends), counting what was written
+    pub remaining: Vec<(u64, u64)>,
+    /// byte ranges still missing, counting only what was flushed to the disk
+    pub flushed: Option<Vec<(u64, u64)>>,
+}
+
+/// How often the checkpoint is refreshed.
+pub const CHECKPOINT_EVERY: Duration = Duration::from_secs(5);
+/// How often written data is flushed to the disk (every Nth checkpoint).
+pub const FLUSH_EVERY_N: u32 = 6;
+
 /// Live progress of one download, read by the window every half second.
 #[derive(Default)]
 pub struct Progress {
@@ -69,6 +91,7 @@ pub struct Progress {
     pub path: Mutex<String>,
     pub phase: Mutex<String>,
     pub nets: Mutex<Vec<Arc<NetUse>>>,
+    pub checkpoint: Mutex<Option<Checkpoint>>,
 }
 
 impl Progress {
@@ -205,7 +228,10 @@ pub async fn probe(client: &Client, url: &str, headers: &[(String, String)]) -> 
 // ---------------------------------------------------------------- the plan
 
 struct Seg {
+    /// next byte to hand out to a stream
     pos: u64,
+    /// bytes before this are written to the file (pos can be ahead while a write is in flight)
+    committed: u64,
     end: u64, // inclusive
 }
 
@@ -223,8 +249,9 @@ impl Plan {
     fn all_done(&self) -> bool {
         self.segs.iter().all(|s| s.pos > s.end)
     }
+    /// Ranges not yet written to the file.
     fn left(&self) -> Vec<(u64, u64)> {
-        self.segs.iter().filter(|s| s.pos <= s.end).map(|s| (s.pos, s.end)).collect()
+        self.segs.iter().filter(|s| s.committed <= s.end).map(|s| (s.committed, s.end)).collect()
     }
     fn next(&mut self) -> Option<usize> {
         while let Some(i) = self.queue.pop_front() {
@@ -242,7 +269,7 @@ impl Plan {
         let mid = self.segs[best].pos + rem / 2;
         let end = self.segs[best].end;
         self.segs[best].end = mid - 1;
-        self.segs.push(Seg { pos: mid, end });
+        self.segs.push(Seg { pos: mid, committed: mid, end });
         let i = self.segs.len() - 1;
         self.active.insert(i);
         Some(i)
@@ -414,7 +441,7 @@ pub async fn run_direct(job: DirectJob, nets: &[Network], ctx: Ctx) -> Outcome {
     }
     let plan = Plan {
         queue: (0..ranges.len()).collect(),
-        segs: ranges.into_iter().map(|(pos, end)| Seg { pos, end }).collect(),
+        segs: ranges.into_iter().map(|(pos, end)| Seg { pos, committed: pos, end }).collect(),
         active: HashSet::new(),
     };
     let multi = Arc::new(Multi {
@@ -426,6 +453,41 @@ pub async fn run_direct(job: DirectJob, nets: &[Network], ctx: Ctx) -> Outcome {
         last_err: Mutex::new(String::new()),
     });
 
+    if job.set_total {
+        *p.checkpoint.lock().unwrap() = Some(Checkpoint { size, remaining: multi.plan.lock().unwrap().left(), flushed: None });
+    }
+    let saver_stop = CancellationToken::new();
+    let saver = if job.set_total {
+        let (m, stop) = (multi.clone(), saver_stop.clone());
+        Some(tokio::spawn(async move {
+            let mut tick = 0u32;
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = tokio::time::sleep(CHECKPOINT_EVERY) => {}
+                }
+                tick += 1;
+                let remaining = m.plan.lock().unwrap().left();
+                let mut flushed = m.ctx.progress.checkpoint.lock().unwrap().as_ref().and_then(|c| c.flushed.clone());
+                if tick % FLUSH_EVERY_N == 0 {
+                    // what was written before the flush is on the disk after it
+                    let m2 = m.clone();
+                    #[cfg(test)]
+                    let skip = std::env::var("NF_NO_SYNC").is_ok();
+                    #[cfg(not(test))]
+                    let skip = false;
+                    let ok = skip || matches!(tokio::task::spawn_blocking(move || m2.file.sync_data()).await, Ok(Ok(())));
+                    if ok {
+                        flushed = Some(remaining.clone());
+                    }
+                }
+                *m.ctx.progress.checkpoint.lock().unwrap() = Some(Checkpoint { size, remaining, flushed });
+            }
+        }))
+    } else {
+        None
+    };
+
     let mut workers = JoinSet::new();
     for lane in &lanes {
         *lane.usage.status.lock().unwrap() = "downloading".into();
@@ -436,12 +498,21 @@ pub async fn run_direct(job: DirectJob, nets: &[Network], ctx: Ctx) -> Outcome {
         }
     }
     while workers.join_next().await.is_some() {}
+    saver_stop.cancel();
+    if let Some(h) = saver {
+        let _ = h.await;
+    }
 
     let (done, left) = {
         let plan = multi.plan.lock().unwrap();
         (plan.all_done(), plan.left())
     };
     let err = multi.last_err.lock().unwrap().clone();
+    if !done {
+        // stopping (pause, error, app closing): flush once so the saved ranges survive a power cut
+        let m2 = multi.clone();
+        let _ = tokio::task::spawn_blocking(move || m2.file.sync_data()).await;
+    }
     drop(multi); // closes the file
     for lane in &lanes {
         let mut s = lane.usage.status.lock().unwrap();
@@ -567,13 +638,23 @@ async fn fetch(m: &Multi, lane: &Lane, i: usize) -> Result<(), String> {
         if len == 0 {
             break;
         }
-        m.ctx.shared.global.take(len).await;
-        lane.limiter.take(len).await;
+        let limited = async {
+            m.ctx.shared.global.take(len).await;
+            lane.limiter.take(len).await;
+        };
+        tokio::select! {
+            _ = m.ctx.cancel.cancelled() => {
+                m.plan.lock().unwrap().segs[i].pos = off; // not written: give the bytes back
+                break;
+            }
+            _ = limited => {}
+        }
         if let Err(e) = write_at(&m.file, &chunk[..len], off) {
             m.plan.lock().unwrap().segs[i].pos = off; // give the bytes back
             return Err(format!("disk error: {e}"));
         }
         let n = len as u64;
+        m.plan.lock().unwrap().segs[i].committed = off + n;
         m.ctx.progress.done.fetch_add(n, Ordering::Relaxed);
         lane.usage.bytes.fetch_add(n, Ordering::Relaxed);
         lane.counter.fetch_add(n, Ordering::Relaxed);
@@ -632,8 +713,17 @@ async fn single(
                 Ok(Ok(Some(c))) => c,
             }
         };
-        ctx.shared.global.take(chunk.len()).await;
-        lane.limiter.take(chunk.len()).await;
+        let limited = async {
+            ctx.shared.global.take(chunk.len()).await;
+            lane.limiter.take(chunk.len()).await;
+        };
+        tokio::select! {
+            _ = ctx.cancel.cancelled() => {
+                *lane.usage.status.lock().unwrap() = "stopped".into();
+                return Outcome::Paused { path: Some(path.clone()), remaining: None };
+            }
+            _ = limited => {}
+        }
         if let Err(e) = file.write_all(&chunk) {
             return fail(format!("disk error: {e}"));
         }
@@ -676,6 +766,62 @@ mod tests {
         std::fs::read_to_string("/proc/self/status").ok().and_then(|s| {
             s.lines().find(|l| l.starts_with("VmRSS")).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok())
         }).unwrap_or(0) / 1024
+    }
+
+    fn cpu_secs() -> f64 {
+        let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        let f: Vec<&str> = s.rsplit(')').next().unwrap_or("").split_whitespace().collect();
+        let t = |i: usize| f.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        (t(11) + t(12)) / 100.0
+    }
+
+    /// Crash test: kill the download at ~30% (no pause, no cleanup), then continue
+    /// from the last saved checkpoint and finish. The caller compares checksums.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn crash_resume_big() {
+        let Ok(url) = std::env::var("NF_BIG_URL") else { return };
+        let size: u64 = std::env::var("NF_BIG_SIZE").unwrap().parse().unwrap();
+        let dir = PathBuf::from(std::env::var("NF_BIG_DIR").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let t0 = std::time::Instant::now();
+        let cpu0 = cpu_secs();
+
+        let c = ctx();
+        let job = DirectJob { url: url.clone(), headers: vec![], dest: Dest::Folder { dir: dir.clone(), sort: false, name_hint: None },
+            resume: None, expected_size: None, streams: 4, set_total: true };
+        let nets_v = nets();
+        let c2 = c.clone();
+        let task = tokio::spawn(async move { run_direct(job, &nets_v, c2).await });
+        let mut peak = 0;
+        let kill_at: f64 = std::env::var("NF_KILL_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.3);
+        while (c.progress.done.load(Ordering::Relaxed) as f64) < size as f64 * kill_at {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            peak = peak.max(rss_mb());
+        }
+        task.abort(); // like the app being killed: nothing is cleaned up or saved
+        let _ = task.await;
+        let reached = c.progress.done.load(Ordering::Relaxed);
+        let cp = c.progress.checkpoint.lock().unwrap().clone().expect("a checkpoint was saved");
+        let saved = cp.size - cp.remaining.iter().map(|(a, b)| b - a + 1).sum::<u64>();
+        let path = PathBuf::from(c.progress.path.lock().unwrap().clone());
+        println!("[{:>5.1}s] killed at {} MB; last checkpoint covers {} MB ({} MB to redo); file known: {}",
+            t0.elapsed().as_secs_f64(), reached >> 20, saved >> 20, (reached - saved) >> 20, path.display());
+        assert!(saved <= reached);
+        assert!(crate::util::part_path(&path).exists(), ".part file must be where the checkpoint says");
+
+        let c = ctx();
+        let job = DirectJob { url, headers: vec![], dest: Dest::File(path.clone()), resume: Some(cp.remaining),
+            expected_size: Some(size), streams: 4, set_total: true };
+        let out = run_direct(job, &nets(), c.clone()).await;
+        assert!(matches!(out, Outcome::Done(_)), "resume {out:?}");
+        peak = peak.max(rss_mb());
+        let secs = t0.elapsed().as_secs_f64();
+        let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        println!("[{:>5.1}s] finished after resume; files in folder: {:?}", secs, leftovers);
+        println!("LOWEND peak_rss_mb={} cpu_seconds={:.1} wall_seconds={:.1} avg_MBps={:.0}",
+            peak, cpu_secs() - cpu0, secs, (size >> 20) as f64 / secs);
+        assert_eq!(leftovers.len(), 1, "no orphan files");
     }
 
     /// 10 GB stress test: pause at 25%, resume, server outage mid-way, retry, finish.

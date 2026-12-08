@@ -672,6 +672,26 @@ mod tests {
         MediaJob { url, quality: "1080".into(), audio_only: audio, folder: dir.to_path_buf(), title_hint: "t".into(), existing_path: None }
     }
 
+    /// Real YouTube check (needs internet): analyze, then download at the default quality.
+    #[tokio::test]
+    async fn youtube_real() {
+        let Ok(url) = std::env::var("NF_YT_URL") else { return };
+        let tools = Tools { bin: PathBuf::from(std::env::var("NF_BIN").unwrap_or("/nonexistent".into())) };
+        let s = Settings::default();
+        let info = analyze(&tools, &s, &url).await.expect("analyze");
+        println!("YT analyze: title={:?} duration={}s qualities={:?}", info.title, info.duration, info.heights);
+        let dir = std::env::temp_dir().join(format!("nfyt{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let c = ctx();
+        let out = run_media(&tools, &s, job(url.clone(), &dir, false), &[], c.clone(), 4).await;
+        let Outcome::Done(p) = out else { panic!("YT download: {out:?}") };
+        println!("YT video -> {} ({} KB) [{}]", p.file_name().unwrap().to_string_lossy(), std::fs::metadata(&p).unwrap().len() / 1024, streams_of(&p));
+        let out = run_media(&tools, &s, job(url, &dir, true), &[], ctx(), 4).await;
+        let Outcome::Done(p) = out else { panic!("YT music: {out:?}") };
+        println!("YT music -> {} ({} KB) [{}]", p.file_name().unwrap().to_string_lossy(), std::fs::metadata(&p).unwrap().len() / 1024, streams_of(&p));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn real_ytdlp_and_merge() {
         let Ok(ip) = std::env::var("NF_IP") else { return };
