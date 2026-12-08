@@ -672,6 +672,88 @@ mod tests {
         Ctx { cancel: CancellationToken::new(), progress: Arc::new(Progress::default()), shared: Arc::new(Shared::new()) }
     }
 
+    fn rss_mb() -> u64 {
+        std::fs::read_to_string("/proc/self/status").ok().and_then(|s| {
+            s.lines().find(|l| l.starts_with("VmRSS")).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok())
+        }).unwrap_or(0) / 1024
+    }
+
+    /// 10 GB stress test: pause at 25%, resume, server outage mid-way, retry, finish.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stress_big() {
+        let Ok(url) = std::env::var("NF_BIG_URL") else { return };
+        let size: u64 = std::env::var("NF_BIG_SIZE").unwrap().parse().unwrap();
+        let dir = PathBuf::from(std::env::var("NF_BIG_DIR").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let t0 = std::time::Instant::now();
+        let mut peak = 0u64;
+
+        // phase 1: start, pause at 25%
+        let c = ctx();
+        let (cc, pp) = (c.cancel.clone(), c.progress.clone());
+        let mon = tokio::spawn(async move {
+            let mut peak = 0;
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                peak = peak.max(rss_mb());
+                if pp.done.load(Ordering::Relaxed) > size / 4 { cc.cancel(); return peak; }
+            }
+        });
+        let job = DirectJob { url: url.clone(), headers: vec![], dest: Dest::Folder { dir: dir.clone(), sort: false, name_hint: None },
+            resume: None, expected_size: None, streams: 4, set_total: true };
+        let out = run_direct(job, &nets(), c.clone()).await;
+        peak = peak.max(mon.await.unwrap());
+        let (path, rem) = match out { Outcome::Paused { path: Some(p), remaining: Some(r) } => (p, r), o => panic!("phase1 {o:?}") };
+        println!("[{:>5.1}s] phase 1 paused at {} MB, {} ranges left, peak RSS {} MB",
+            t0.elapsed().as_secs_f64(), c.progress.done.load(Ordering::Relaxed) >> 20, rem.len(), peak);
+
+        // phase 2: resume; at ~50% the server goes down for 20 s
+        let c = ctx();
+        let pp = c.progress.clone();
+        let outage = tokio::spawn(async move {
+            let mut peak = 0;
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                peak = peak.max(rss_mb());
+                if pp.done.load(Ordering::Relaxed) > size / 2 { break; }
+            }
+            println!("[outage] server stopped at {} MB", pp.done.load(Ordering::Relaxed) >> 20);
+            std::process::Command::new("sh").arg("-c").arg(std::env::var("NF_STOP").unwrap()).status().unwrap();
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            std::process::Command::new("sh").arg("-c").arg(std::env::var("NF_START").unwrap()).status().unwrap();
+            println!("[outage] server back");
+            peak
+        });
+        let job = DirectJob { url: url.clone(), headers: vec![], dest: Dest::File(path.clone()), resume: Some(rem),
+            expected_size: Some(size), streams: 4, set_total: true };
+        let out = run_direct(job, &nets(), c.clone()).await;
+        println!("[{:>5.1}s] phase 2 outcome: {}", t0.elapsed().as_secs_f64(), match &out {
+            Outcome::Done(_) => "DONE (survived outage)".to_string(),
+            Outcome::Failed { error, remaining, .. } => format!("FAILED: {error} ({} ranges left)", remaining.as_ref().map(|r| r.len()).unwrap_or(0)),
+            Outcome::Paused { .. } => "paused".into() });
+        peak = peak.max(outage.await.unwrap());
+        let rem = match out {
+            Outcome::Done(_) => None,
+            Outcome::Failed { remaining, .. } => remaining,
+            Outcome::Paused { remaining, .. } => remaining,
+        };
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // phase 3: user presses Retry
+        if let Some(rem) = rem {
+            let c = ctx();
+            let job = DirectJob { url, headers: vec![], dest: Dest::File(path.clone()), resume: Some(rem),
+                expected_size: Some(size), streams: 4, set_total: true };
+            let out = run_direct(job, &nets(), c.clone()).await;
+            assert!(matches!(out, Outcome::Done(_)), "phase3 {out:?}");
+            println!("[{:>5.1}s] phase 3 (retry) finished", t0.elapsed().as_secs_f64());
+        }
+        peak = peak.max(rss_mb());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+        println!("DONE file={} size={} peak RSS {} MB", path.display(), size, peak);
+    }
+
     #[tokio::test]
     async fn split_pause_resume() {
         let Ok(url) = std::env::var("NF_TEST_URL") else { return };
