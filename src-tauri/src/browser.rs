@@ -31,6 +31,39 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// File types that are downloads, not pages. Clicking such a link hands it to NetFuse right away.
+const FILE_EXTS: &[&str] = &[
+    "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "tgz", "zst", "exe", "msi", "msix", "apk", "xapk", "iso", "img",
+    "dmg", "pkg", "deb", "rpm", "appimage", "bin", "torrent", "mp4", "mkv", "avi", "mov", "wmv", "flv", "m4v",
+    "mp3", "m4a", "flac", "wav", "aac", "ogg", "opus",
+];
+
+pub fn is_file_link(url: &tauri::Url) -> bool {
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return false;
+    }
+    let last = url.path_segments().and_then(|mut s| s.next_back()).unwrap_or("");
+    match last.rsplit_once('.') {
+        Some((_, ext)) => FILE_EXTS.contains(&ext.to_lowercase().as_str()),
+        None => false,
+    }
+}
+
+/// Address of the page currently shown (used as the Referer for caught downloads).
+static CURRENT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn current_page() -> String {
+    CURRENT.lock().map(|c| c.clone()).unwrap_or_default()
+}
+
+fn catching(app: &AppHandle) -> bool {
+    app.state::<Arc<Manager>>().settings.read().unwrap().catch_browser_downloads
+}
+
+fn emit_download(app: &AppHandle, url: &str, referer: &str) {
+    let _ = app.emit_to(UI, "browser-download", json!({"url": url, "referer": referer}));
+}
+
 fn emit_nav(app: &AppHandle, url: &str, loading: bool) {
     let _ = app.emit_to(UI, "browser-nav", json!({"url": url, "loading": loading}));
 }
@@ -55,23 +88,28 @@ pub fn web(app: &AppHandle) -> Result<Webview, String> {
     let a5 = app.clone();
     let builder = WebviewBuilder::new(WEB, WebviewUrl::External(home_url))
         .on_navigation(move |url| {
+            if is_file_link(url) && catching(&a1) {
+                emit_download(&a1, url.as_str(), &current_page());
+                return false; // stay on the page; NetFuse downloads the file
+            }
             emit_nav(&a1, url.as_str(), true);
             true
         })
         .on_page_load(move |_wv, payload| {
             let loading = matches!(payload.event(), PageLoadEvent::Started);
+            if let Ok(mut c) = CURRENT.lock() {
+                *c = payload.url().to_string();
+            }
             emit_nav(&a2, payload.url().as_str(), loading);
         })
         .on_document_title_changed(move |_wv, title| {
             let _ = a3.emit_to(UI, "browser-title", json!({"title": title}));
         })
-        .on_download(move |wv, event| {
+        .on_download(move |_wv, event| {
             if let DownloadEvent::Requested { url, .. } = event {
-                let catch = a4.state::<Arc<Manager>>().settings.read().unwrap().catch_browser_downloads;
                 let web_link = url.scheme() == "http" || url.scheme() == "https";
-                if catch && web_link {
-                    let referer = wv.url().map(|u| u.to_string()).unwrap_or_default();
-                    let _ = a4.emit_to(UI, "browser-download", json!({"url": url.as_str(), "referer": referer}));
+                if web_link && catching(&a4) {
+                    emit_download(&a4, url.as_str(), &current_page());
                     return false; // NetFuse downloads it instead
                 }
             }
@@ -84,6 +122,12 @@ pub fn web(app: &AppHandle) -> Result<Webview, String> {
             }
             NewWindowResponse::Deny
         });
+    // On Linux the download handler only works on a web context of its own.
+    #[cfg(target_os = "linux")]
+    let builder = match app.path().app_data_dir() {
+        Ok(d) => builder.data_directory(d.join("browser")),
+        Err(_) => builder,
+    };
     window
         .add_child(builder, LogicalPosition::new(-10000.0, -10000.0), LogicalSize::new(800.0, 600.0))
         .map_err(|e| e.to_string())
@@ -104,7 +148,16 @@ pub fn to_url(input: &str, search: impl Fn(&str) -> String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::to_url;
+    use super::{is_file_link, to_url};
+    #[test]
+    fn file_links() {
+        let u = |s: &str| tauri::Url::parse(s).unwrap();
+        assert!(is_file_link(&u("https://a.com/files/setup.EXE?x=1")));
+        assert!(is_file_link(&u("http://a.com/movie.mp4")));
+        assert!(!is_file_link(&u("https://a.com/watch?v=1")));
+        assert!(!is_file_link(&u("https://a.com/page.html")));
+        assert!(!is_file_link(&u("https://a.com/")));
+    }
     #[test]
     fn urls() {
         let s = |q: &str| format!("S:{q}");

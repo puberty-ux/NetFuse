@@ -242,6 +242,7 @@ impl Manager {
     }
 
     fn network_views(&self) -> Vec<NetView> {
+        let idle = self.running.lock().unwrap().is_empty();
         let s = self.settings.read().unwrap();
         let bytes = self.shared.net_bytes_snapshot();
         let mut ns = self.net_speed.lock().unwrap();
@@ -264,7 +265,7 @@ impl Manager {
             .map(|n| NetView {
                 net: n.clone(),
                 enabled: !s.disabled_networks.contains(&n.id),
-                speed: ns.2.get(&n.id).copied().unwrap_or(0.0),
+                speed: if idle { 0.0 } else { ns.2.get(&n.id).copied().unwrap_or(0.0) },
                 limit_kbps: s.network_limits.get(&n.id).copied().unwrap_or(0),
             })
             .collect()
