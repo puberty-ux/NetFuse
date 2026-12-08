@@ -178,3 +178,13 @@ pub async fn browser_action(app: AppHandle, action: String) -> Result<(), String
 pub async fn browser_url(app: AppHandle) -> Result<String, String> {
     Ok(browser::web(&app)?.url().map(|u| u.to_string()).unwrap_or_default())
 }
+
+#[tauri::command]
+pub fn open_log(m: M) {
+    let path = crate::util::log_path().unwrap_or_else(|| m.data_dir().join("netfuse.log"));
+    if path.exists() {
+        crate::util::open_path(&path, true);
+    } else {
+        crate::util::open_path(&m.data_dir(), false);
+    }
+}

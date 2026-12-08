@@ -179,6 +179,7 @@ function metaText(it) {
     parts.push(fmtSpeed(it.speed));
     const eta = fmtTime(it.eta);
     if (eta) parts.push(`${eta} left`);
+    if (it.kind === "direct" && !it.resumable) parts.push("this site can't continue after a pause");
   } else if (it.status === "queued") {
     parts.push("Waiting for a free slot…");
   } else if (it.status === "completed") {
@@ -326,6 +327,12 @@ function renderList() {
 }
 
 function itemAction(it, act) {
+  if (act === "pause" && it.kind === "direct" && !it.resumable && it.status === "downloading") {
+    askConfirm("Pause this download?",
+      "This website doesn't allow a download to continue later. If you pause now, it will start again from the beginning.",
+      "Pause anyway", () => invoke("pause", { id: it.id }));
+    return;
+  }
   if (act === "pause") invoke("pause", { id: it.id });
   else if (act === "resume") invoke("resume", { id: it.id });
   else if (act === "open") invoke("open_item", { id: it.id, folder: false });
@@ -333,7 +340,17 @@ function itemAction(it, act) {
   else if (act === "remove") confirmRemove(it);
 }
 
+function askConfirm(title, text, okLabel, onOk) {
+  $("#confirm-title").textContent = title;
+  $("#confirm-text").textContent = text;
+  $("#confirm-check-line").hidden = true;
+  $("#confirm-ok").textContent = okLabel;
+  openModal("#confirm");
+  $("#confirm-ok").onclick = () => { closeModal("#confirm"); onOk(); };
+}
+
 function confirmRemove(it) {
+  $("#confirm-ok").textContent = "Remove";
   const done = it.status === "completed";
   $("#confirm-title").textContent = "Remove this download?";
   $("#confirm-text").textContent = `“${it.name || it.url}” will be removed from the list.` + (!done && it.kind !== "torrent" ? " The unfinished part will be deleted." : "");
@@ -489,7 +506,10 @@ function renderSettings() {
       }
       if (r.type === "about") {
         return `<div class="set-row"><div class="set-text"><div class="set-label">NetFuse ${esc(S.version)}</div>
-          <div class="set-desc">Combines your internet connections into one faster download. Free and open source.</div></div></div>`;
+          <div class="set-desc">Combines your internet connections into one faster download. Free and open source.</div></div></div>
+          <div class="set-row"><div class="set-text"><div class="set-label">Problem report</div>
+          <div class="set-desc">If a download misbehaves, open this file and send a photo or copy of its last lines.</div></div>
+          <div class="set-ctrl"><button class="btn" id="btn-open-log">${icon("doc")}Open log file</button></div></div>`;
       }
       let ctrl = "";
       const v = s[r.k];
@@ -543,6 +563,7 @@ $("#settings").addEventListener("click", async (e) => {
     return;
   }
   if (e.target.closest("[data-openfolder]")) { invoke("open_folder", { path: S.settings.download_dir }); return; }
+  if (e.target.closest("#btn-open-log")) { invoke("open_log"); return; }
   const up = e.target.closest("#btn-update-ytdlp");
   if (up) {
     up.disabled = true;

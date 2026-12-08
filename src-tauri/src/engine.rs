@@ -66,7 +66,7 @@ pub struct NetUse {
 /// - NetFuse crashes or is force-closed: everything it wrote is still kept by Windows,
 ///   so `remaining` (refreshed every 5 s, cheap) is right.
 /// - Power cut or Windows crash: only data flushed to the disk survives, so
-///   `flushed` (refreshed every 30 s, after a flush) is the one to trust.
+///   `flushed` (refreshed every 10 s, after a flush) is the one to trust.
 /// Flushing every 5 s was tested and made big downloads up to 15x slower.
 #[derive(Clone, Debug)]
 pub struct Checkpoint {
@@ -80,7 +80,7 @@ pub struct Checkpoint {
 /// How often the checkpoint is refreshed.
 pub const CHECKPOINT_EVERY: Duration = Duration::from_secs(5);
 /// How often written data is flushed to the disk (every Nth checkpoint).
-pub const FLUSH_EVERY_N: u32 = 6;
+pub const FLUSH_EVERY_N: u32 = 2;
 
 /// Live progress of one download, read by the window every half second.
 #[derive(Default)]
@@ -92,6 +92,8 @@ pub struct Progress {
     pub phase: Mutex<String>,
     pub nets: Mutex<Vec<Arc<NetUse>>>,
     pub checkpoint: Mutex<Option<Checkpoint>>,
+    /// the server allows only one connection: a pause or crash means starting over
+    pub no_resume: AtomicBool,
 }
 
 impl Progress {
@@ -126,6 +128,8 @@ pub struct DirectJob {
     pub streams: usize,
     /// false when several files add up to one progress bar (videos)
     pub set_total: bool,
+    /// save checkpoints so a pause or crash can continue this file
+    pub checkpoint: bool,
 }
 
 #[derive(Debug)]
@@ -374,6 +378,13 @@ pub async fn run_direct(job: DirectJob, nets: &[Network], ctx: Ctx) -> Outcome {
             None => *usage.status.lock().unwrap() = "can't reach".into(),
         }
     }
+    {
+        let st: Vec<String> = usages.iter().map(|u| format!("{}={}", u.name, u.status.lock().unwrap())).collect();
+        match &info {
+            Some(i) => crate::util::log(format!("  check: size={:?} split_allowed={} networks: {}", i.size, i.ranges, st.join(", "))),
+            None => crate::util::log(format!("  check failed: {first_err} networks: {}", st.join(", "))),
+        }
+    }
     let Some(info) = info else {
         return Outcome::Failed {
             path: None,
@@ -386,6 +397,7 @@ pub async fn run_direct(job: DirectJob, nets: &[Network], ctx: Ctx) -> Outcome {
     let mut resume = job.resume.clone();
     if let (Some(exp), Some(sz)) = (job.expected_size, info.size) {
         if exp != sz {
+            crate::util::log(format!("  file size changed on the server ({exp} -> {sz}): starting over"));
             resume = None; // the file changed on the server: start over
         }
     }
@@ -412,6 +424,8 @@ pub async fn run_direct(job: DirectJob, nets: &[Network], ctx: Ctx) -> Outcome {
     let size = match info.size {
         Some(s) if info.ranges && s > 0 => s,
         _ => {
+            crate::util::log("  this server allows one connection only: a pause or crash will start over");
+            p.no_resume.store(true, Ordering::Relaxed);
             for l in lanes.iter().skip(1) {
                 *l.usage.status.lock().unwrap() = "not used".into();
             }
@@ -421,6 +435,13 @@ pub async fn run_direct(job: DirectJob, nets: &[Network], ctx: Ctx) -> Outcome {
 
     // 4. split download
     let fresh = resume.is_none() || !part.exists();
+    crate::util::log(format!(
+        "  start: {} (saved ranges: {}, .part file present: {}) -> {}",
+        path.display(),
+        resume.as_ref().map(|r| r.len().to_string()).unwrap_or("none".into()),
+        part.exists(),
+        if fresh { "from the beginning" } else { "continuing" }
+    ));
     let file = match OpenOptions::new().read(true).write(true).create(true).truncate(fresh).open(&part) {
         Ok(f) => f,
         Err(e) => return Outcome::Failed { path: Some(path), error: format!("Can't write file: {e}"), remaining: None },
@@ -453,11 +474,11 @@ pub async fn run_direct(job: DirectJob, nets: &[Network], ctx: Ctx) -> Outcome {
         last_err: Mutex::new(String::new()),
     });
 
-    if job.set_total {
+    if job.checkpoint {
         *p.checkpoint.lock().unwrap() = Some(Checkpoint { size, remaining: multi.plan.lock().unwrap().left(), flushed: None });
     }
     let saver_stop = CancellationToken::new();
-    let saver = if job.set_total {
+    let saver = if job.checkpoint {
         let (m, stop) = (multi.clone(), saver_stop.clone());
         Some(tokio::spawn(async move {
             let mut tick = 0u32;
@@ -512,6 +533,14 @@ pub async fn run_direct(job: DirectJob, nets: &[Network], ctx: Ctx) -> Outcome {
         // stopping (pause, error, app closing): flush once so the saved ranges survive a power cut
         let m2 = multi.clone();
         let _ = tokio::task::spawn_blocking(move || m2.file.sync_data()).await;
+        if job.checkpoint {
+            *p.checkpoint.lock().unwrap() = Some(Checkpoint { size, remaining: left.clone(), flushed: Some(left.clone()) });
+        }
+    }
+    {
+        let missing: u64 = left.iter().map(|(a, b)| b - a + 1).sum();
+        crate::util::log(format!("  stop: done={done} cancelled={} still missing={} MB ({} ranges) {err}",
+            ctx.cancel.is_cancelled(), missing >> 20, left.len()));
     }
     drop(multi); // closes the file
     for lane in &lanes {
@@ -789,7 +818,7 @@ mod tests {
 
         let c = ctx();
         let job = DirectJob { url: url.clone(), headers: vec![], dest: Dest::Folder { dir: dir.clone(), sort: false, name_hint: None },
-            resume: None, expected_size: None, streams: 4, set_total: true };
+            resume: None, expected_size: None, streams: 4, set_total: true, checkpoint: true };
         let nets_v = nets();
         let c2 = c.clone();
         let task = tokio::spawn(async move { run_direct(job, &nets_v, c2).await });
@@ -812,7 +841,7 @@ mod tests {
 
         let c = ctx();
         let job = DirectJob { url, headers: vec![], dest: Dest::File(path.clone()), resume: Some(cp.remaining),
-            expected_size: Some(size), streams: 4, set_total: true };
+            expected_size: Some(size), streams: 4, set_total: true, checkpoint: true };
         let out = run_direct(job, &nets(), c.clone()).await;
         assert!(matches!(out, Outcome::Done(_)), "resume {out:?}");
         peak = peak.max(rss_mb());
@@ -847,7 +876,7 @@ mod tests {
             }
         });
         let job = DirectJob { url: url.clone(), headers: vec![], dest: Dest::Folder { dir: dir.clone(), sort: false, name_hint: None },
-            resume: None, expected_size: None, streams: 4, set_total: true };
+            resume: None, expected_size: None, streams: 4, set_total: true, checkpoint: true };
         let out = run_direct(job, &nets(), c.clone()).await;
         peak = peak.max(mon.await.unwrap());
         let (path, rem) = match out { Outcome::Paused { path: Some(p), remaining: Some(r) } => (p, r), o => panic!("phase1 {o:?}") };
@@ -872,7 +901,7 @@ mod tests {
             peak
         });
         let job = DirectJob { url: url.clone(), headers: vec![], dest: Dest::File(path.clone()), resume: Some(rem),
-            expected_size: Some(size), streams: 4, set_total: true };
+            expected_size: Some(size), streams: 4, set_total: true, checkpoint: true };
         let out = run_direct(job, &nets(), c.clone()).await;
         println!("[{:>5.1}s] phase 2 outcome: {}", t0.elapsed().as_secs_f64(), match &out {
             Outcome::Done(_) => "DONE (survived outage)".to_string(),
@@ -890,7 +919,7 @@ mod tests {
         if let Some(rem) = rem {
             let c = ctx();
             let job = DirectJob { url, headers: vec![], dest: Dest::File(path.clone()), resume: Some(rem),
-                expected_size: Some(size), streams: 4, set_total: true };
+                expected_size: Some(size), streams: 4, set_total: true, checkpoint: true };
             let out = run_direct(job, &nets(), c.clone()).await;
             assert!(matches!(out, Outcome::Done(_)), "phase3 {out:?}");
             println!("[{:>5.1}s] phase 3 (retry) finished", t0.elapsed().as_secs_f64());
@@ -917,7 +946,7 @@ mod tests {
         });
         let job = DirectJob {
             url: url.clone(), headers: vec![], dest: Dest::Folder { dir: dir.clone(), sort: true, name_hint: None },
-            resume: None, expected_size: None, streams: 3, set_total: true,
+            resume: None, expected_size: None, streams: 3, set_total: true, checkpoint: true,
         };
         let out = run_direct(job, &nets(), c1.clone()).await;
         let (path, remaining) = match out {
@@ -937,7 +966,7 @@ mod tests {
         let c2 = ctx();
         let job = DirectJob {
             url, headers: vec![], dest: Dest::File(path.clone()), resume: Some(remaining),
-            expected_size: Some(original.len() as u64), streams: 3, set_total: true,
+            expected_size: Some(original.len() as u64), streams: 3, set_total: true, checkpoint: true,
         };
         match run_direct(job, &nets(), c2.clone()).await {
             Outcome::Done(p) => assert_eq!(p, path),

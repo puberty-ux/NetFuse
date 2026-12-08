@@ -39,6 +39,9 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
+            let _ = std::fs::create_dir_all(&data_dir);
+            util::init_log(&data_dir);
+            util::log(format!("NetFuse {} started on {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS));
             let downloads = app
                 .path()
                 .download_dir()
@@ -73,6 +76,7 @@ fn main() {
             commands::browser_go,
             commands::browser_action,
             commands::browser_url,
+            commands::open_log,
         ])
         .build(tauri::generate_context!())
         .expect("NetFuse failed to start");

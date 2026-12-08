@@ -1989,7 +1989,7 @@ dependencies = [
 
 [[package]]
 name = "netfuse"
-version = "2.0.0"
+version = "2.0.4"
 dependencies = [
  "base64 0.22.1",
  "netdev",

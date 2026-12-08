@@ -237,6 +237,8 @@ pub struct MediaJob {
     pub folder: PathBuf,
     pub title_hint: String,
     pub existing_path: Option<PathBuf>,
+    /// saved state of the part (video or audio) that was downloading: its size and missing ranges
+    pub resume_piece: Option<(u64, Vec<(u64, u64)>)>,
 }
 
 fn selector(settings: &Settings, quality: &str, audio_only: bool) -> Vec<String> {
@@ -299,7 +301,11 @@ pub async fn run_media(
             Some(outcome) => return outcome,
             None => {
                 if ctx.cancel.is_cancelled() {
-                    return Outcome::Paused { path: job.existing_path.clone(), remaining: None };
+                    // keep what was saved before: nothing new was downloaded
+                    return Outcome::Paused {
+                        path: job.existing_path.clone(),
+                        remaining: job.resume_piece.as_ref().map(|(_, r)| r.clone()),
+                    };
                 }
             }
         }
@@ -396,6 +402,7 @@ async fn fused(
     p.done.store(0, Ordering::Relaxed);
 
     let mut files = Vec::new();
+    let mut first_missing = true;
     for (k, piece) in pieces.iter().enumerate() {
         let pp = piece_path(&final_path, k, &piece.ext);
         if pp.exists() {
@@ -404,23 +411,35 @@ async fn fused(
             files.push(pp);
             continue;
         }
+        // only the first unfinished part can have a saved state (parts download one after another)
+        let (resume, expected) = match &job.resume_piece {
+            Some((size, rem)) if first_missing && crate::util::part_path(&pp).exists() => (Some(rem.clone()), Some(*size)),
+            _ => (None, None),
+        };
+        first_missing = false;
+        if let (Some(rem), Some(size)) = (&resume, expected) {
+            let missing: u64 = rem.iter().map(|(a, b)| b - a + 1).sum();
+            p.done.fetch_add(size.saturating_sub(missing), Ordering::Relaxed);
+        }
+        crate::util::log(format!("  video part {k} ({}) {}", piece.ext, if resume.is_some() { "continuing" } else { "from the beginning" }));
         let dj = DirectJob {
             url: piece.url.clone(),
             headers: piece.headers.clone(),
             dest: Dest::File(pp.clone()),
-            resume: None,
-            expected_size: None,
+            resume,
+            expected_size: expected,
             streams,
             set_total: false,
+            checkpoint: true,
         };
         match engine::run_direct(dj, nets, ctx.clone()).await {
             Outcome::Done(path) => files.push(path),
-            Outcome::Paused { .. } => return Some(Outcome::Paused { path: Some(final_path), remaining: None }),
-            Outcome::Failed { error, .. } => {
+            Outcome::Paused { remaining, .. } => return Some(Outcome::Paused { path: Some(final_path), remaining }),
+            Outcome::Failed { error, remaining, .. } => {
                 if k == 0 && p.done.load(Ordering::Relaxed) == 0 {
                     return None; // links refused: try yt-dlp's own downloader
                 }
-                return Some(Outcome::Failed { path: Some(final_path), error, remaining: None });
+                return Some(Outcome::Failed { path: Some(final_path), error, remaining });
             }
         }
     }
@@ -669,7 +688,51 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).split_whitespace().collect::<Vec<_>>().join(",")
     }
     fn job(url: String, dir: &Path, audio: bool) -> MediaJob {
-        MediaJob { url, quality: "1080".into(), audio_only: audio, folder: dir.to_path_buf(), title_hint: "t".into(), existing_path: None }
+        MediaJob { url, quality: "1080".into(), audio_only: audio, folder: dir.to_path_buf(), title_hint: "t".into(), existing_path: None, resume_piece: None }
+    }
+
+    /// A video pauses in the middle of its first part, then continues from there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn video_pause_resume() {
+        let Ok(bin) = std::env::var("NF_FAKEBIG") else { return };
+        let tools = Tools { bin: PathBuf::from(bin) };
+        let s = Settings::default();
+        let dir = std::env::temp_dir().join(format!("nfvid{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let c = ctx();
+        let cc = c.cancel.clone();
+        let pp = c.progress.clone();
+        tokio::spawn(async move {
+            while pp.done.load(Ordering::Relaxed) < 300 << 20 { tokio::time::sleep(Duration::from_millis(100)).await; }
+            cc.cancel();
+        });
+        let out = run_media(&tools, &s, job("https://www.youtube.com/watch?v=b1".into(), &dir, false), &nets(), c.clone(), 4).await;
+        let Outcome::Paused { path: Some(path), remaining: Some(rem) } = out else { panic!("expected pause with saved ranges: {out:?}") };
+        let size = c.progress.checkpoint.lock().unwrap().as_ref().map(|c| c.size).unwrap();
+        let saved = size - rem.iter().map(|(a, b)| b - a + 1).sum::<u64>();
+        println!("paused video at {} MB, saved {} MB of part 1 ({} MB)", c.progress.done.load(Ordering::Relaxed) >> 20, saved >> 20, size >> 20);
+        // continue: it must start near where it stopped, not from 0
+        let c2 = ctx();
+        let cc = c2.cancel.clone();
+        let pp = c2.progress.clone();
+        let first = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let f2 = first.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let d = pp.done.load(Ordering::Relaxed);
+                if d > 0 && f2.load(Ordering::Relaxed) == 0 { f2.store(d, Ordering::Relaxed); }
+                if d > 600 << 20 { cc.cancel(); return; }
+            }
+        });
+        let mut j = job("https://www.youtube.com/watch?v=b1".into(), &dir, false);
+        j.existing_path = Some(path);
+        j.resume_piece = Some((size, rem));
+        let out = run_media(&tools, &s, j, &nets(), c2.clone(), 4).await;
+        println!("after continuing, progress started at {} MB; outcome: {}", first.load(Ordering::Relaxed) >> 20,
+            if matches!(out, Outcome::Paused { remaining: Some(_), .. }) { "paused again with saved ranges" } else { "other" });
+        assert!(first.load(Ordering::Relaxed) >= saved, "must continue from the saved point");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Real YouTube check (needs internet): analyze, then download at the default quality.

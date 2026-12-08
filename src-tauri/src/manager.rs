@@ -40,6 +40,8 @@ pub struct Item {
     pub remaining_flushed: Option<Vec<(u64, u64)>>,
     /// when the checkpoint above was saved (Unix seconds; 0 = remaining is fully safe)
     pub checkpoint_at: u64,
+    /// size of the file (or video part) that `remaining` belongs to
+    pub resume_size: u64,
     pub thumbnail: String,
     pub torrent_file: String,
 }
@@ -169,12 +171,20 @@ impl Manager {
                 // the app stopped mid-download (crash, power cut, forced close):
                 // continue from the last checkpoint automatically
                 it.status = "queued".into();
-                if it.kind == "direct" && it.checkpoint_at > 0 && crate::util::restarted_since(it.checkpoint_at) {
+                let restarted = it.checkpoint_at > 0 && crate::util::restarted_since(it.checkpoint_at);
+                if (it.kind == "direct" || it.kind == "media") && restarted {
                     // Windows restarted: data written but not flushed may be gone
                     it.remaining = it.remaining_flushed.take();
-                    let missing: u64 = it.remaining.iter().flatten().map(|(a, b)| b - a + 1).sum();
-                    it.done = if it.remaining.is_some() { it.total.saturating_sub(missing) } else { 0 };
+                    if it.kind == "direct" {
+                        let missing: u64 = it.remaining.iter().flatten().map(|(a, b)| b - a + 1).sum();
+                        it.done = if it.remaining.is_some() { it.total.saturating_sub(missing) } else { 0 };
+                    }
                 }
+                crate::util::log(format!(
+                    "startup: '{}' was interrupted; computer restarted since: {restarted}; saved ranges: {}",
+                    it.name,
+                    it.remaining.as_ref().map(|r| r.len().to_string()).unwrap_or("none".into())
+                ));
                 it.remaining_flushed = None;
                 it.checkpoint_at = 0;
             }
@@ -217,6 +227,10 @@ impl Manager {
         *self.settings.write().unwrap() = new;
         self.apply_limits();
         self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.data_dir.clone()
     }
 
     pub fn tool_status(&self) -> Vec<ToolStatus> {
@@ -299,7 +313,9 @@ impl Manager {
             let (mut done, mut total, mut name, mut path) = (it.done, it.total, it.name.clone(), it.path.clone());
             let (mut phase, mut nets) = (String::new(), Vec::new());
             let mut speed = 0.0;
+            let mut resumable = it.kind != "direct" || it.remaining.is_some() || it.done == 0;
             if let Some(h) = running.get(&it.id) {
+                resumable = !h.progress.no_resume.load(Ordering::Relaxed);
                 active += 1;
                 let p = &h.progress;
                 done = p.done.load(Ordering::Relaxed);
@@ -358,7 +374,7 @@ impl Manager {
                 quality: it.quality.clone(),
                 audio_only: it.audio_only,
                 thumbnail: it.thumbnail.clone(),
-                resumable: it.kind != "direct" || it.remaining.is_some() || it.done == 0,
+                resumable,
                 speed,
                 eta,
                 phase,
@@ -424,16 +440,18 @@ impl Manager {
                 new_file = true;
             }
             it.total = p.total.load(Ordering::Relaxed);
-            if it.kind == "direct" {
+            it.done = p.done.load(Ordering::Relaxed);
+            if it.kind == "direct" || it.kind == "media" {
                 if let Some(cp) = p.checkpoint.lock().unwrap().clone() {
-                    let missing: u64 = cp.remaining.iter().map(|(a, b)| b - a + 1).sum();
-                    it.done = cp.size.saturating_sub(missing);
+                    if it.kind == "direct" {
+                        let missing: u64 = cp.remaining.iter().map(|(a, b)| b - a + 1).sum();
+                        it.done = cp.size.saturating_sub(missing);
+                    }
                     it.remaining = Some(cp.remaining);
                     it.remaining_flushed = cp.flushed;
+                    it.resume_size = cp.size;
                     it.checkpoint_at = now_secs();
                 }
-            } else {
-                it.done = p.done.load(Ordering::Relaxed);
             }
         }
         new_file
@@ -729,6 +747,14 @@ impl Manager {
         let settings = self.settings.read().unwrap().clone();
         let nets = self.active_networks();
         let streams = settings.streams(nets.len());
+        crate::util::log(format!(
+            "#{id} {} '{}' starting; saved ranges: {}; file: {}; networks: {}",
+            item.kind,
+            item.name,
+            item.remaining.as_ref().map(|r| r.len().to_string()).unwrap_or("none".into()),
+            if item.path.is_empty() { "(new)".to_string() } else { item.path.clone() },
+            nets.iter().map(|n| n.name.clone()).collect::<Vec<_>>().join(", ")
+        ));
 
         let outcome = match item.kind.as_str() {
             "media" => {
@@ -739,6 +765,10 @@ impl Manager {
                     folder: PathBuf::from(&item.folder),
                     title_hint: item.name.clone(),
                     existing_path: (!item.path.is_empty()).then(|| PathBuf::from(&item.path)),
+                    resume_piece: match (&item.remaining, item.resume_size) {
+                        (Some(r), size) if size > 0 => Some((size, r.clone())),
+                        _ => None,
+                    },
                 };
                 media::run_media(&self.tools, &settings, job, &nets, ctx.clone(), streams).await
             }
@@ -777,6 +807,7 @@ impl Manager {
                     expected_size: (item.total > 0).then_some(item.total),
                     streams,
                     set_total: true,
+                    checkpoint: true,
                 };
                 engine::run_direct(job, &nets, ctx.clone()).await
             }
@@ -801,6 +832,15 @@ impl Manager {
         let ppath = progress.path.lock().unwrap().clone();
         let mut notify: Option<(String, bool)> = None;
         let exiting = self.exiting.load(Ordering::Relaxed);
+        let cp_size = progress.checkpoint.lock().unwrap().as_ref().map(|c| c.size).unwrap_or(0);
+        crate::util::log(format!(
+            "#{id} ended: {}",
+            match &outcome {
+                Outcome::Done(p) => format!("finished {}", p.display()),
+                Outcome::Paused { remaining, .. } => format!("paused; saved ranges: {}", remaining.as_ref().map(|r| r.len().to_string()).unwrap_or("none (will start over)".into())),
+                Outcome::Failed { error, remaining, .. } => format!("failed: {error}; saved ranges: {}", remaining.as_ref().map(|r| r.len().to_string()).unwrap_or("none".into())),
+            }
+        ));
         self.with_item(id, |it| {
             it.remaining_flushed = None;
             it.checkpoint_at = 0;
@@ -824,6 +864,7 @@ impl Manager {
                     }
                     it.done = it.total.max(it.done);
                     it.remaining = None;
+                    it.resume_size = 0;
                     it.error.clear();
                     it.finished = now_secs();
                     notify = Some((it.name.clone(), true));
@@ -836,6 +877,7 @@ impl Manager {
                         it.path = p.to_string_lossy().to_string();
                     }
                     it.remaining = remaining.clone();
+                    it.resume_size = if remaining.is_some() { cp_size } else { 0 };
                     if it.kind == "direct" && it.remaining.is_none() {
                         it.done = 0;
                     }
@@ -847,6 +889,7 @@ impl Manager {
                         it.path = p.to_string_lossy().to_string();
                     }
                     it.remaining = remaining.clone();
+                    it.resume_size = if remaining.is_some() { cp_size } else { 0 };
                     if it.kind == "direct" && it.remaining.is_none() {
                         it.done = 0;
                     }

@@ -1,7 +1,9 @@
 //! Small helpers shared by every module.
 
 use std::fs::File;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_secs() -> u64 {
@@ -9,6 +11,45 @@ pub fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Start writing the diagnostic log (netfuse.log in the app's data folder).
+pub fn init_log(dir: &Path) {
+    let _ = LOG_PATH.set(dir.join("netfuse.log"));
+}
+
+pub fn log_path() -> Option<PathBuf> {
+    LOG_PATH.get().cloned()
+}
+
+/// UTC "YYYY-MM-DD HH:MM:SS" for a Unix time.
+fn utc_text(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // days since 1970-01-01 to a calendar date (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", rem / 3600, rem / 60 % 60, rem % 60)
+}
+
+/// Add one line to the diagnostic log (kept under about 1 MB).
+pub fn log(msg: impl AsRef<str>) {
+    let Some(p) = LOG_PATH.get() else { return };
+    if std::fs::metadata(p).map(|m| m.len() > 1_000_000).unwrap_or(false) {
+        let _ = std::fs::rename(p, p.with_extension("old.log"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "{} UTC  {}", utc_text(now_secs()), msg.as_ref());
+    }
 }
 
 /// When the computer last started (Unix seconds), if known.
@@ -178,6 +219,11 @@ mod tests {
         assert_eq!(safe_filename("con.txt"), "download_con.txt");
         assert_eq!(category_for("x.MP4"), "Video");
         assert_eq!(category_for("x.bin"), "Other");
+    }
+    #[test]
+    fn log_time() {
+        assert_eq!(utc_text(0), "1970-01-01 00:00:00");
+        assert_eq!(utc_text(1_765_200_000), "2025-12-08 13:20:00");
     }
     #[test]
     fn restart_detection() {

@@ -1,6 +1,6 @@
 [package]
 name = "netfuse"
-version = "2.0.3"
+version = "2.0.4"
 description = "Combine several internet connections into one fast download manager"
 edition = "2021"
 
